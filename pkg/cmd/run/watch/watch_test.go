@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmd/run/shared"
@@ -14,7 +15,7 @@ import (
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
-	"github.com/cli/go-gh/v2/pkg/api"
+	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/google/shlex"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -326,7 +327,7 @@ func TestWatchRun(t *testing.T) {
 				)
 				reg.Register(
 					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/1234"),
-					httpmock.JSONErrorResponse(404, api.HTTPError{
+					httpmock.JSONErrorResponse(404, ghapi.HTTPError{
 						StatusCode: 404,
 						Message:    "run 1234 not found",
 					}),
@@ -523,4 +524,112 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderRun_annotationCache(t *testing.T) {
+	t.Run("queued job refetched after completion without overwriting other jobs", func(t *testing.T) {
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+
+		inProgressRun := shared.TestRunWithCommit(2, shared.InProgress, "", "commit2")
+		completedRun := shared.TestRun(2, shared.Completed, shared.Failure)
+
+		queuedJob := shared.Job{ID: 10, Name: "cool job", Status: shared.Queued, RunID: 2}
+		inProgressJob := shared.Job{ID: 20, Name: "sad job", Status: shared.InProgress, RunID: 2}
+
+		// Poll 1: job 10 is queued, job 20 is in progress; neither should be cached.
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"), httpmock.JSONResponse(inProgressRun))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"), httpmock.JSONResponse(shared.TestWorkflow))
+		reg.Register(httpmock.REST("GET", "runs/2/jobs"), httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{queuedJob, inProgressJob}}))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/10/annotations"), httpmock.JSONResponse([]shared.Annotation{}))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"), httpmock.JSONResponse([]shared.Annotation{}))
+
+		// Poll 2: both jobs complete and emit annotations; both should be cached separately.
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"), httpmock.JSONResponse(completedRun))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"), httpmock.JSONResponse(shared.TestWorkflow))
+		reg.Register(httpmock.REST("GET", "runs/2/jobs"), httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{shared.SuccessfulJob, shared.FailedJob}}))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/10/annotations"), httpmock.JSONResponse(shared.SuccessfulJobAnnotations))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"), httpmock.JSONResponse(shared.FailedJobAnnotations))
+
+		// Poll 3: both jobs hit cache without refetching or overwriting each other.
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"), httpmock.JSONResponse(completedRun))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"), httpmock.JSONResponse(shared.TestWorkflow))
+		reg.Register(httpmock.REST("GET", "runs/2/jobs"), httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{shared.SuccessfulJob, shared.FailedJob}}))
+
+		ios, _, _, _ := iostreams.Test()
+		opts := WatchOptions{
+			IO: ios,
+			Now: func() time.Time {
+				return time.Date(2021, 2, 23, 5, 50, 0, 0, time.UTC)
+			},
+		}
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		repo := ghrepo.New("OWNER", "REPO")
+		cache := map[int64][]shared.Annotation{}
+
+		var out bytes.Buffer
+		run, err := renderRun(&out, opts, client, repo, &inProgressRun, "", cache)
+		require.NoError(t, err)
+		assert.Empty(t, cache)
+
+		out.Reset()
+		run, err = renderRun(&out, opts, client, repo, run, "", cache)
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "the job is happy")
+		assert.Contains(t, out.String(), "the job is sad")
+		assert.Equal(t, shared.SuccessfulJobAnnotations, cache[10])
+		assert.Equal(t, shared.FailedJobAnnotations, cache[20])
+
+		out.Reset()
+		_, err = renderRun(&out, opts, client, repo, run, "", cache)
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "the job is happy")
+		assert.Contains(t, out.String(), "the job is sad")
+	})
+
+	t.Run("completed job with empty annotations is cached and preserves sibling annotations", func(t *testing.T) {
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+
+		inProgressRun := shared.TestRunWithCommit(2, shared.InProgress, "", "commit2")
+		completedRun := shared.TestRun(2, shared.Completed, shared.Failure)
+		inProgressJob := shared.Job{ID: 20, Name: "sad job", Status: shared.InProgress, RunID: 2}
+
+		// Poll 1: job 10 has annotations, job 11 completes with none, job 20 is in progress.
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"), httpmock.JSONResponse(inProgressRun))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"), httpmock.JSONResponse(shared.TestWorkflow))
+		reg.Register(httpmock.REST("GET", "runs/2/jobs"), httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{shared.SuccessfulJob, shared.SuccessfulJobWithoutStepLogs, inProgressJob}}))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/10/annotations"), httpmock.JSONResponse(shared.SuccessfulJobAnnotations))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/11/annotations"), httpmock.JSONResponse([]shared.Annotation{}))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"), httpmock.JSONResponse([]shared.Annotation{}))
+
+		// Poll 2: job 10 and job 11 are served from cache (empty cache for 11 must not wipe job 10); job 20 completes with failure annotation.
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"), httpmock.JSONResponse(completedRun))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"), httpmock.JSONResponse(shared.TestWorkflow))
+		reg.Register(httpmock.REST("GET", "runs/2/jobs"), httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{shared.SuccessfulJob, shared.SuccessfulJobWithoutStepLogs, shared.FailedJob}}))
+		reg.Register(httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"), httpmock.JSONResponse(shared.FailedJobAnnotations))
+
+		ios, _, _, _ := iostreams.Test()
+		opts := WatchOptions{
+			IO: ios,
+			Now: func() time.Time {
+				return time.Date(2021, 2, 23, 5, 50, 0, 0, time.UTC)
+			},
+		}
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		repo := ghrepo.New("OWNER", "REPO")
+		cache := map[int64][]shared.Annotation{}
+
+		var out bytes.Buffer
+		run, err := renderRun(&out, opts, client, repo, &inProgressRun, "", cache)
+		require.NoError(t, err)
+		_, ok := cache[11]
+		assert.True(t, ok)
+
+		out.Reset()
+		_, err = renderRun(&out, opts, client, repo, run, "", cache)
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "the job is happy")
+		assert.Contains(t, out.String(), "the job is sad")
+	})
 }
